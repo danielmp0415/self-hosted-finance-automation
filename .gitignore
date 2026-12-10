@@ -1,0 +1,35 @@
+# Secretos: van a un gestor de contraseñas, nunca a GitHub
+.env
+.env.*
+!.env.example
+restored-config/
+secretos/
+*.key
+*.pem
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Estados de cuenta descargados del banco (datos bancarios: no van a GitHub)
+estados/
+estados*/
+
+# Cualquier archivo bancario o exportación, esté donde esté
+*.pdf
+*.csv
+*.xls
+*.xlsx
+*.ofx
+*.qif
+*.zip
+# El lector también acepta .txt: solo se suben los requirements
+*.txt
+!requirements.txt
+
+# Basura de Windows (copias desde el Explorador) y del sistema
+*Zone.Identifier
+.DS_Store
+Thumbs.db

@@ -1,0 +1,283 @@
+# =============================================================================
+# Finanzas personales: Sure + n8n + backups (restic)
+# Fase 1 — funciona con Docker Engine o Docker Desktop, en amd64 y arm64.
+#
+#   docker compose up -d --build        # levantar todo
+#   docker compose run --rm backup init # una sola vez: crear el repositorio restic
+#   docker compose run --rm backup now  # backup manual
+#   docker compose run --rm backup verify
+#   docker compose run --rm restore latest   # ver README antes de usarlo
+#
+# Reglas que sigue este archivo:
+# - Datos en volúmenes con nombre (nunca bind mounts). Las únicas rutas del
+#   host son relativas y de configuración (init de Postgres, la carpeta del
+#   proyecto en modo lectura para respaldar .env y compose).
+# - `name: finanzas` fija el nombre del proyecto: los volúmenes se llaman
+#   finanzas_* en cualquier carpeta y en cualquier máquina.
+# - Puertos publicados solo en 127.0.0.1.
+# - Zona horaria (TZ en .env) igual en todos los contenedores.
+# =============================================================================
+
+name: finanzas
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-tz: &tz
+  TZ: ${TZ:-UTC}
+
+x-db-env: &db_env
+  POSTGRES_USER: ${POSTGRES_USER:-sure_user}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en .env (ejecuta scripts/init-env.sh)}
+  POSTGRES_DB: ${POSTGRES_DB:-sure_production}
+
+x-rails-env: &rails_env
+  <<: [*db_env, *tz]
+  SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Falta SECRET_KEY_BASE en .env (ejecuta scripts/init-env.sh)}
+  # Claves de cifrado propias (recomendado por Sure en instalaciones nuevas).
+  # NO cambiarlas nunca una vez haya datos: guárdalas también en un gestor de contraseñas.
+  ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY: ${ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY:?Falta ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY}
+  ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY: ${ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY:?Falta ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY}
+  ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT: ${ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT:?Falta ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT}
+  SELF_HOSTED: "true"
+  RAILS_FORCE_SSL: "false"
+  RAILS_ASSUME_SSL: "false"
+  DB_HOST: db
+  DB_PORT: "5432"
+  REDIS_URL: redis://redis:6379/1
+  # El equipo no está siempre encendido: deja que los trabajos programados perdidos se pongan al día
+  # hasta 24 h después (por defecto Sure solo da 10 minutos).
+  SIDEKIQ_CRON_GRACE_PERIOD_SECONDS: ${SIDEKIQ_CRON_GRACE_PERIOD_SECONDS:-86400}
+  # IA dentro de Sure (opcional; se decide en la fase 5).
+  OPENAI_ACCESS_TOKEN: ${OPENAI_ACCESS_TOKEN:-}
+  OPENAI_MODEL: ${OPENAI_MODEL:-}
+  OPENAI_URI_BASE: ${OPENAI_URI_BASE:-}
+
+x-sure-image: &sure_image ghcr.io/we-promise/sure:${SURE_IMAGE_TAG:?Fija SURE_IMAGE_TAG en .env (p. ej. 2026.11.30)}
+
+x-backup-env: &backup_env
+  <<: *tz
+  PGHOST: db
+  PGPORT: "5432"
+  PGUSER: ${POSTGRES_USER:-sure_user}
+  PGPASSWORD: ${POSTGRES_PASSWORD}
+  SURE_DB: ${POSTGRES_DB:-sure_production}
+  N8N_DB: n8n
+  N8N_DB_USER: n8n
+  N8N_DB_PASSWORD: ${N8N_DB_PASSWORD}   # solo lo usa la restauración
+  RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:-}
+  RESTIC_PASSWORD: ${RESTIC_PASSWORD:-}
+  RESTIC_HOST: finanzas
+  RESTIC_CACHE_DIR: /cache
+  # Backblaze B2 por su API S3 (opción recomendada por restic para B2)
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  # Google Drive vía rclone (remoto llamado "gdrive", configurado solo con variables)
+  RCLONE_CONFIG_GDRIVE_TYPE: drive
+  RCLONE_CONFIG_GDRIVE_SCOPE: drive.file
+  RCLONE_CONFIG_GDRIVE_CLIENT_ID: ${RCLONE_CONFIG_GDRIVE_CLIENT_ID:-}
+  RCLONE_CONFIG_GDRIVE_CLIENT_SECRET: ${RCLONE_CONFIG_GDRIVE_CLIENT_SECRET:-}
+  RCLONE_CONFIG_GDRIVE_TOKEN: ${RCLONE_CONFIG_GDRIVE_TOKEN:-}
+  # Programación y retención
+  BACKUP_HOUR: ${BACKUP_HOUR:-13}
+  BACKUP_MAX_AGE_HOURS: ${BACKUP_MAX_AGE_HOURS:-24}
+  BACKUP_CHECK_INTERVAL_SECONDS: ${BACKUP_CHECK_INTERVAL_SECONDS:-600}
+  KEEP_DAILY: ${KEEP_DAILY:-7}
+  KEEP_WEEKLY: ${KEEP_WEEKLY:-4}
+  KEEP_MONTHLY: ${KEEP_MONTHLY:-12}
+  # Avisos (opcionales hasta la fase 3)
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+  TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+  # Solo para el manifiesto de cada backup
+  SURE_IMAGE_TAG: ${SURE_IMAGE_TAG:-}
+  N8N_IMAGE_TAG: ${N8N_IMAGE_TAG:-}
+
+services:
+  # ---------------------------------------------------------------- Sure -----
+  web:
+    image: *sure_image
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SURE_PORT:-3010}:3000"
+    environment:
+      <<: *rails_env
+    volumes:
+      - sure-storage:/rails/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    dns: [8.8.8.8, 1.1.1.1]
+    networks: [finanzas]
+    logging: *logging
+
+  worker:
+    image: *sure_image
+    command: bundle exec sidekiq
+    restart: unless-stopped
+    environment:
+      <<: *rails_env
+    volumes:
+      - sure-storage:/rails/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    dns: [8.8.8.8, 1.1.1.1]
+    networks: [finanzas]
+    logging: *logging
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      <<: [*db_env, *tz]
+      PGTZ: ${TZ:-UTC}
+      # Solo lo usa el script de init (primera vez que se crea el volumen)
+      N8N_DB_PASSWORD: ${N8N_DB_PASSWORD:?Falta N8N_DB_PASSWORD en .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [finanzas]
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      <<: *tz
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [finanzas]
+    logging: *logging
+
+  # ----------------------------------------------------------------- n8n -----
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:${N8N_IMAGE_TAG:?Fija N8N_IMAGE_TAG en .env (p. ej. 2.49.9)}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"
+    environment:
+      <<: *tz
+      GENERIC_TIMEZONE: ${TZ:-UTC}
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: db
+      DB_POSTGRESDB_PORT: "5432"
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: n8n
+      DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Falta N8N_ENCRYPTION_KEY en .env}
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      N8N_EDITOR_BASE_URL: http://localhost:${N8N_PORT:-5678}/
+      WEBHOOK_URL: http://localhost:${N8N_PORT:-5678}/
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_RUNNERS_ENABLED: "true"
+      N8N_DEFAULT_BINARY_DATA_MODE: filesystem
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "720"   # horas (30 días)
+    volumes:
+      - n8n-data:/home/node/.n8n
+      # Estado de los backups, para la alerta de 48 h (lo lee un workflow).
+      # Está dentro de ~/.n8n-files, la única carpeta que n8n 2.x deja leer.
+      - backup-status:/home/node/.n8n-files/backup-status:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks: [finanzas]
+    logging: *logging
+
+  # ------------------------------------------------- lector de estados -----
+  # Convierte estados de cuenta (PDF, TXT, Excel) en transacciones validadas.
+  # Sin puertos publicados: solo n8n lo usa, en http://lector:8000/leer
+  lector:
+    build: ./lector
+    image: finanzas-lector:local
+    restart: unless-stopped
+    environment:
+      <<: *tz
+      LECTOR_MONEDA: ${LECTOR_MONEDA:-XYZ}
+      LECTOR_SIMBOLO: ${LECTOR_SIMBOLO:-X$$}
+      LECTOR_PAIS: ${LECTOR_PAIS:-XY}
+      LECTOR_CIUDADES: ${LECTOR_CIUDADES:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/salud', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks: [finanzas]
+    logging: *logging
+
+  # ------------------------------------------------------------- backups -----
+  backup:
+    build: ./backup
+    image: finanzas-backup:local
+    restart: unless-stopped
+    stop_grace_period: 60s   # deja terminar un backup en curso
+    command: ["daemon"]
+    environment:
+      <<: *backup_env
+    volumes:
+      - sure-storage:/backup-src/volumes/sure-storage:ro
+      - n8n-data:/backup-src/volumes/n8n-data:ro
+      - .:/backup-src/config:ro
+      - backup-status:/state
+      - restic-cache:/cache
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [finanzas]
+    logging: *logging
+
+  # Solo se usa a mano: `docker compose run --rm restore latest`
+  restore:
+    profiles: [restore]
+    image: finanzas-backup:local
+    build: ./backup
+    entrypoint: ["/usr/local/bin/backup.sh", "restore"]
+    environment:
+      <<: *backup_env
+    volumes:
+      - sure-storage:/backup-src/volumes/sure-storage
+      - n8n-data:/backup-src/volumes/n8n-data
+      - .:/project
+      - backup-status:/state
+      - restic-cache:/cache
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [finanzas]
+
+volumes:
+  postgres-data:
+  redis-data:
+  sure-storage:
+  n8n-data:
+  backup-status:
+  restic-cache:
+
+networks:
+  finanzas:
+    driver: bridge
